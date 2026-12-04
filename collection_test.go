@@ -3,10 +3,12 @@ package chromem
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"math/rand"
 	"os"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -308,6 +310,121 @@ func TestCollection_AddConcurrently_Error(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
+}
+
+func TestCollection_AddDocuments_PersistenceFailureRollback(t *testing.T) {
+	ctx := context.Background()
+	vectors := []float32{-0.40824828, 0.40824828, 0.81649655} // normalized version of `{-0.1, 0.1, 0.2}`
+	embeddingFunc := func(_ context.Context, _ string) ([]float32, error) {
+		return vectors, nil
+	}
+
+	// A pre-existing document in the same collection must survive a failed batch.
+	existingDocs := []Document{
+		{ID: "existing", Content: "already here", Embedding: vectors},
+	}
+	batchDocs := []Document{
+		{ID: "new-1", Content: "first new doc", Embedding: vectors},
+		{ID: "new-2", Content: "second new doc", Embedding: vectors},
+	}
+
+	t.Run("staging failure rolls back whole batch", func(t *testing.T) {
+		persistDir := t.TempDir()
+
+		db, err := NewPersistentDB(persistDir, false)
+		if err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+		c, err := db.GetOrCreateCollection("test", nil, embeddingFunc)
+		if err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+
+		if err := c.AddDocuments(ctx, existingDocs, 2); err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+
+		// Simulate the persistence directory becoming temporarily unavailable by
+		// making it read-only. Creating the gob temp file inside it then fails
+		// for every document of the batch, while the already persisted files stay
+		// in place.
+		// Root bypasses permission checks, in which case the fault injection can't
+		// be simulated this way and the scenario is skipped.
+		collectionDir := c.persistDirectory
+		if os.Geteuid() == 0 {
+			t.Skip("read-only directory can't block writes when running as root")
+		}
+		if err := os.Chmod(collectionDir, 0o500); err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(collectionDir, 0o700) })
+
+		err = c.AddDocuments(ctx, batchDocs, 2)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+
+		// In-memory state must not contain any document of the failed batch.
+		if c.Count() != len(existingDocs) {
+			t.Fatalf("expected %d documents in memory, got %d", len(existingDocs), c.Count())
+		}
+		for _, doc := range batchDocs {
+			if _, err := c.GetByID(ctx, doc.ID); err == nil {
+				t.Fatalf("document %q should not be registered after failed batch", doc.ID)
+			}
+		}
+
+		// No staged temp file must be left behind and no document of the batch
+		// must have been written to its final location.
+		entries, err := os.ReadDir(collectionDir)
+		if err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".tmp-") {
+				t.Fatalf("staged temp file was not rolled back: %s", entry.Name())
+			}
+		}
+		for _, doc := range batchDocs {
+			if _, err := os.Stat(c.getDocPath(doc.ID)); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("document file for %q should not exist, stat err: %v", doc.ID, err)
+			}
+		}
+
+		// Restore the directory and reopen the DB. The ghost entries must not
+		// show up after restart, while the pre-existing document is still there.
+		if err := os.Chmod(collectionDir, 0o700); err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+
+		reopenedDB, err := NewPersistentDB(persistDir, false)
+		if err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+		reopenedCol := reopenedDB.GetCollection("test", embeddingFunc)
+		if reopenedCol == nil {
+			t.Fatal("expected collection after restart, got nil")
+		}
+		if reopenedCol.Count() != len(existingDocs) {
+			t.Fatalf("expected %d documents after restart, got %d", len(existingDocs), reopenedCol.Count())
+		}
+		for _, doc := range batchDocs {
+			if _, err := reopenedCol.GetByID(ctx, doc.ID); err == nil {
+				t.Fatalf("document %q should not exist after restart", doc.ID)
+			}
+		}
+		if _, err := reopenedCol.GetByID(ctx, existingDocs[0].ID); err != nil {
+			t.Fatalf("pre-existing document should survive, got %v", err)
+		}
+
+		// Once the directory is writable again, the same batch goes in fully.
+		if err := reopenedCol.AddDocuments(ctx, batchDocs, 2); err != nil {
+			t.Fatal("expected no error, got", err)
+		}
+		if reopenedCol.Count() != len(existingDocs)+len(batchDocs) {
+			t.Fatalf("expected %d documents after retry, got %d", len(existingDocs)+len(batchDocs), reopenedCol.Count())
+		}
+	})
 }
 
 func TestCollection_QueryError(t *testing.T) {

@@ -189,6 +189,10 @@ func (c *Collection) AddConcurrently(ctx context.Context, ids []string, embeddin
 // AddDocuments adds documents to the collection with the specified concurrency.
 // If the documents don't have embeddings, they will be created using the collection's
 // embedding function.
+// The whole batch is atomic: either every document is persisted and registered,
+// or none of them is. On any failure all staged files are rolled back and the
+// in-memory collection stays untouched, so a failed batch leaves no trace neither
+// in memory nor on disk.
 // Upon error, concurrently running operations are canceled and the error is returned.
 func (c *Collection) AddDocuments(ctx context.Context, documents []Document, concurrency int) error {
 	if len(documents) == 0 {
@@ -198,7 +202,6 @@ func (c *Collection) AddDocuments(ctx context.Context, documents []Document, con
 	if concurrency < 1 {
 		return errors.New("concurrency must be at least 1")
 	}
-	// For other validations we rely on AddDocument.
 
 	var sharedErr error
 	sharedErrLock := sync.Mutex{}
@@ -217,9 +220,14 @@ func (c *Collection) AddDocuments(ctx context.Context, documents []Document, con
 
 	var wg sync.WaitGroup
 	semaphore := make(chan struct{}, concurrency)
-	for _, doc := range documents {
+
+	// Phase 1: prepare all documents (validate and create/normalize embeddings).
+	// Nothing touches the collection's state yet, so a failure here leaves the
+	// collection exactly as it was before the call.
+	prepared := make([]Document, len(documents))
+	for i, doc := range documents {
 		wg.Add(1)
-		go func(doc Document) {
+		go func(i int, doc Document) {
 			defer wg.Done()
 
 			// Don't even start if another goroutine already failed.
@@ -231,28 +239,103 @@ func (c *Collection) AddDocuments(ctx context.Context, documents []Document, con
 			semaphore <- struct{}{}
 			defer func() { <-semaphore }()
 
-			err := c.AddDocument(ctx, doc)
+			preparedDoc, err := c.prepareDocument(ctx, doc)
 			if err != nil {
 				setSharedErr(fmt.Errorf("couldn't add document '%s': %w", doc.ID, err))
 				return
 			}
-		}(doc)
+			prepared[i] = preparedDoc
+		}(i, doc)
 	}
 
 	wg.Wait()
 
-	return sharedErr
+	if sharedErr != nil {
+		return sharedErr
+	}
+
+	// In-memory DBs have no disk to sync: register the whole batch in one go.
+	if c.persistDirectory == "" {
+		c.documentsLock.Lock()
+		for i := range prepared {
+			doc := prepared[i]
+			c.documents[doc.ID] = &doc
+		}
+		c.documentsLock.Unlock()
+		return nil
+	}
+
+	// Phase 2: stage the whole batch as gob temp files. Nothing is visible at the
+	// final location until every document of the batch is safely written.
+	type stagedDoc struct {
+		doc  Document
+		tmp  string
+		dest string
+	}
+	staged := make([]stagedDoc, 0, len(prepared))
+	for i := range prepared {
+		doc := prepared[i]
+		destPath := c.getDocPath(doc.ID)
+		tmpPath, err := stageToTempFile(destPath, doc, c.compress, "")
+		if err != nil {
+			// Nothing was registered in memory or moved into place yet.
+			for _, s := range staged {
+				rollbackStagedFiles(s.tmp)
+			}
+			return fmt.Errorf("couldn't persist document '%s' to %q: %w", doc.ID, destPath, err)
+		}
+		staged = append(staged, stagedDoc{doc: doc, tmp: tmpPath, dest: destPath})
+	}
+
+	// Phase 3: atomically move all staged files into their final locations and
+	// only then register them in memory. If anything fails here, undo every
+	// already moved file, every remaining temp file and every memory entry of
+	// this batch, so no trace of the batch is left behind.
+	for i := range staged {
+		if err := commitStagedFile(staged[i].tmp, staged[i].dest); err != nil {
+			for j := 0; j < i; j++ {
+				rollbackStagedFiles(staged[j].dest, staged[j].tmp)
+			}
+			for j := i; j < len(staged); j++ {
+				rollbackStagedFiles(staged[j].tmp)
+			}
+			c.documentsLock.Lock()
+			for _, s := range staged {
+				delete(c.documents, s.doc.ID)
+			}
+			c.documentsLock.Unlock()
+			return fmt.Errorf("couldn't commit document '%s' to %q: %w", staged[i].doc.ID, staged[i].dest, err)
+		}
+	}
+
+	c.documentsLock.Lock()
+	for i := range staged {
+		doc := staged[i].doc
+		c.documents[doc.ID] = &doc
+	}
+	c.documentsLock.Unlock()
+
+	return nil
 }
 
 // AddDocument adds a document to the collection.
 // If the document doesn't have an embedding, it will be created using the collection's
 // embedding function.
 func (c *Collection) AddDocument(ctx context.Context, doc Document) error {
+	// A single document is just a batch of size one, so it goes through the same
+	// atomic staging and commit path as [Collection.AddDocuments].
+	return c.AddDocuments(ctx, []Document{doc}, 1)
+}
+
+// prepareDocument validates a document and creates or normalizes its embedding
+// without touching the collection's state. The returned document has its
+// metadata copied and its embedding ready to be persisted.
+func (c *Collection) prepareDocument(ctx context.Context, doc Document) (Document, error) {
 	if doc.ID == "" {
-		return errors.New("document ID is empty")
+		return Document{}, errors.New("document ID is empty")
 	}
 	if len(doc.Embedding) == 0 && doc.Content == "" {
-		return errors.New("either document embedding or content must be filled")
+		return Document{}, errors.New("either document embedding or content must be filled")
 	}
 
 	// We copy the metadata to avoid data races in case the caller modifies the
@@ -261,12 +344,13 @@ func (c *Collection) AddDocument(ctx context.Context, doc Document) error {
 	for k, v := range doc.Metadata {
 		m[k] = v
 	}
+	doc.Metadata = m
 
 	// Create embedding if they don't exist, otherwise normalize if necessary
 	if len(doc.Embedding) == 0 {
 		embedding, err := c.embed(ctx, doc.Content)
 		if err != nil {
-			return fmt.Errorf("couldn't create embedding of document: %w", err)
+			return Document{}, fmt.Errorf("couldn't create embedding of document: %w", err)
 		}
 		doc.Embedding = embedding
 	} else {
@@ -275,21 +359,7 @@ func (c *Collection) AddDocument(ctx context.Context, doc Document) error {
 		}
 	}
 
-	c.documentsLock.Lock()
-	// We don't defer the unlock because we want to do it earlier.
-	c.documents[doc.ID] = &doc
-	c.documentsLock.Unlock()
-
-	// Persist the document
-	if c.persistDirectory != "" {
-		docPath := c.getDocPath(doc.ID)
-		err := persistToFile(docPath, doc, c.compress, "")
-		if err != nil {
-			return fmt.Errorf("couldn't persist document to %q: %w", docPath, err)
-		}
-	}
-
-	return nil
+	return doc, nil
 }
 
 // ListIDs returns the IDs of all documents in the collection.

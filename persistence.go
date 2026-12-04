@@ -148,6 +148,67 @@ func persistToWriter(w io.Writer, obj any, compress bool, encryptionKey string) 
 	return nil
 }
 
+// stageToTempFile persists an object to a temporary file in the same directory
+// as the destination path, so it can later be atomically moved into place with
+// [commitStagedFile]. The object is serialized the same way as in
+// [persistToFile]. The temporary file is created with a unique, randomized name,
+// so concurrent batches can't overwrite each other's staged files.
+// The caller is responsible for cleaning up the returned path (via
+// [rollbackStagedFiles]) if the batch isn't committed.
+func stageToTempFile(destPath string, obj any, compress bool, encryptionKey string) (string, error) {
+	if destPath == "" {
+		return "", fmt.Errorf("file path is empty")
+	}
+
+	// Create the temp file in the destination's directory so the later rename is
+	// an atomic operation on the same filesystem.
+	f, err := os.CreateTemp(filepath.Dir(destPath), ".tmp-*")
+	if err != nil {
+		return "", fmt.Errorf("couldn't create temporary file: %w", err)
+	}
+	tmpPath := f.Name()
+
+	err = persistToWriter(f, obj, compress, encryptionKey)
+	closeErr := f.Close()
+	if err != nil {
+		_ = removeFile(tmpPath)
+		return "", err
+	}
+	if closeErr != nil {
+		_ = removeFile(tmpPath)
+		return "", fmt.Errorf("couldn't close temporary file: %w", closeErr)
+	}
+
+	return tmpPath, nil
+}
+
+// commitStagedFile atomically moves a staged temporary file to its final
+// destination. Both paths must be on the same filesystem, which is guaranteed
+// when the file was staged with [stageToTempFile].
+func commitStagedFile(tmpPath, destPath string) error {
+	if tmpPath == "" || destPath == "" {
+		return fmt.Errorf("temporary and destination file paths must not be empty")
+	}
+
+	if err := os.Rename(tmpPath, destPath); err != nil {
+		return fmt.Errorf("couldn't move staged file from %q to %q: %w", tmpPath, destPath, err)
+	}
+
+	return nil
+}
+
+// rollbackStagedFiles removes the given files, whether they are still staged
+// temporary files or already committed destinations. Missing files are ignored,
+// so it's safe to call with paths from a partially committed batch.
+func rollbackStagedFiles(paths ...string) {
+	for _, p := range paths {
+		if p == "" {
+			continue
+		}
+		_ = removeFile(p)
+	}
+}
+
 // readFromFile reads an object from a file at the given path. The object is deserialized
 // from gob. `obj` must be a pointer to an instantiated object. The file may
 // optionally be compressed as gzip and/or encrypted with AES-GCM. The encryption

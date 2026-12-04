@@ -236,3 +236,95 @@ func TestPersistenceEncryption(t *testing.T) {
 		})
 	}
 }
+
+func TestStageCommitRollback(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "chromem-go")
+	if err != nil {
+		t.Fatal("expected nil, got", err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	obj := struct {
+		Foo string
+		Bar []float32
+	}{
+		Foo: "test",
+		Bar: []float32{-0.40824828, 0.40824828, 0.81649655},
+	}
+
+	t.Run("stage then commit moves file into place", func(t *testing.T) {
+		destPath := filepath.Join(tempDir, "committed.gob")
+
+		tmpPath, err := stageToTempFile(destPath, obj, false, "")
+		if err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+
+		// The staged file exists under a temp name, the destination doesn't yet.
+		if _, err := os.Stat(tmpPath); err != nil {
+			t.Fatal("expected staged temp file to exist, got", err)
+		}
+		if _, err := os.Stat(destPath); !os.IsNotExist(err) {
+			t.Fatalf("expected destination to not exist before commit, stat err: %v", err)
+		}
+
+		if err := commitStagedFile(tmpPath, destPath); err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+
+		// After the commit the temp file is gone and the destination holds the data.
+		if _, err := os.Stat(tmpPath); !os.IsNotExist(err) {
+			t.Fatalf("expected temp file to be gone after commit, stat err: %v", err)
+		}
+		var res struct {
+			Foo string
+			Bar []float32
+		}
+		if err := readFromFile(destPath, &res, ""); err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+		if res.Foo != obj.Foo || !reflect.DeepEqual(res.Bar, obj.Bar) {
+			t.Fatalf("expected %+v, got %+v", obj, res)
+		}
+	})
+
+	t.Run("rollback removes staged and committed files", func(t *testing.T) {
+		destPath := filepath.Join(tempDir, "rolled-back.gob")
+
+		tmpPath, err := stageToTempFile(destPath, obj, false, "")
+		if err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+		if err := commitStagedFile(tmpPath, destPath); err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+
+		// A second staged file that never gets committed.
+		otherTmp, err := stageToTempFile(filepath.Join(tempDir, "other.gob"), obj, false, "")
+		if err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+
+		rollbackStagedFiles(destPath, otherTmp, "")
+
+		for _, p := range []string{destPath, otherTmp} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("expected %q to be removed, stat err: %v", p, err)
+			}
+		}
+
+		// Rolling back a missing file is a no-op.
+		rollbackStagedFiles(filepath.Join(tempDir, "never-existed.gob"))
+	})
+
+	t.Run("staging into an unavailable directory fails", func(t *testing.T) {
+		blockedPath := filepath.Join(tempDir, "blocked")
+		if err := os.WriteFile(blockedPath, []byte("not a directory"), 0o600); err != nil {
+			t.Fatal("expected nil, got", err)
+		}
+
+		if _, err := stageToTempFile(filepath.Join(blockedPath, "doc.gob"), obj, false, ""); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+}
